@@ -42,7 +42,7 @@ agent container.
 
 The setup container also sleeps while the agent is running, and wakes up
 when the pod is killed (via a `preStop` hook) so it can unmount the
-overlay mount. This is necessary as Kubernetes will refuse to terminate
+overlay mounts. This is necessary as Kubernetes will refuse to terminate
 the container if there's a new mount active. This is also when any new
 files added to the cache during the agent's run are propagated back to
 the persistent host cache, which will be detailed later.
@@ -50,10 +50,26 @@ the persistent host cache, which will be detailed later.
 In order to mount/unmount overlays, the setup container needs to be
 *privileged*. However the agent container does not.
 
+## Implementation Details: Pod Containers
+
+The Pod must comprise two containers:
+
+1. One named `setup`, which is running the image
+   `couchbasebuild/k8s-cache-setup`. This contains the script which
+   implements the mechanism described herein.
+
+2. One named `agent`, which must meet the requirements of the Jenkins
+   Kubernetes plugin: include a supported JDK; download the `agent.jar`
+   and run it with the appropriate arguments; etc. If using the
+   [Universal
+   Entrypoint](https://github.com/couchbase/build-infra/tree/master/docker/entrypoint),
+   the plugin `jenkins/kubernetes` implements this.
+
 ## Implementation Details: Pod Volumes
 
 Each pod makes use of an assortment of volumes, each with several
-required characteristics.
+required characteristics. These requirements are validated by the setup
+container script before creating overlay mounts.
 
 ### Host-mounted cache repository
 
@@ -184,5 +200,11 @@ unmount the `mnt` directory in each.
 ### Other volumes
 
 - secrets configmap stuff
+
+## TODO
+
+- implement copy-stuff-to-persistent-cache-on-shutdown
+
+- implement script to generate Pod specs for given cache loadouts
 
 - figure out the 30-second Terminating stuff...
