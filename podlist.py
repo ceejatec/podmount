@@ -1,3 +1,10 @@
+#!/usr/bin/env -S uv run --script
+
+# /// script
+# dependencies = [
+#   "kubernetes"
+# ]
+# ///
 from kubernetes import client, config
 import pprint
 
@@ -36,12 +43,12 @@ def get_self(namespace):
         print(f"Failed to identify self: {e}")
         return None
 
-def list_pods():
+def list_pods(namespace):
     # Create Kubernetes API client
     v1 = client.CoreV1Api()
 
     # List all pods in the default namespace
-    pods = v1.list_namespaced_pod(namespace="default")
+    pods = v1.list_namespaced_pod(namespace=namespace)
 
     print(f"Found {len(pods.items)} pods:")
     for pod in pods.items:
@@ -64,4 +71,4 @@ if __name__ == "__main__":
     ns = read_namespace()
     me = get_self(ns)
     print(f"My pod: {me.user_info.extra['authentication.kubernetes.io/pod-name']}")
-    list_pods()
+    list_pods(ns)

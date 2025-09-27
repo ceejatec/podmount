@@ -1,4 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+
+# /// script
+# dependencies = [
+#   "kubernetes"
+# ]
+# ///
 """
 Init container script for managing overlay mounts for Kubernetes pod caches.
 
@@ -78,29 +84,36 @@ class InitContainerManager:
 
         cache_volumes = []
 
+        # Find the container named "setup"
+        setup_container = self._find_setup_container(pod)
+
         # Validate required volumes first
-        self._validate_required_volumes(pod)
+        self._validate_required_volumes(pod, setup_container)
 
         # Look for volumes with names ending in '-shared-mount' and validate them
-        for volume in pod.spec.volumes:
+        for volume in setup_container.volume_mounts:
             if volume.name.endswith('-shared-mount'):
                 cache_name = volume.name[:-len('-shared-mount')]
 
-                # Validate that this is an emptyDir volume
-                if not volume.empty_dir:
-                    raise ValueError(f"Cache volume '{volume.name}' must be an emptyDir volume, but it is not")
-
                 # Validate mount propagation for this volume
-                if not volume.mount_propagation == 'Bidirectional':
-                    raise ValueError(f"Cache volume '{volume.name}' must have Bidirectional mount propagation, "
-                                   f"but found '{volume.mount_propagation}'")
+                self._validate_cache_volume_mount(setup_container, volume.name, cache_name)
 
                 cache_volumes.append(cache_name)
                 logger.info(f"Found and validated cache volume: {cache_name}")
 
         return cache_volumes
 
-    def _validate_required_volumes(self, pod):
+    def _find_setup_container(self, pod):
+        """Find the container named 'setup' in the pod spec"""
+        print(pod.spec)
+        for container in pod.spec.containers:
+            if container.name == "init":
+                return container
+
+        # If no container named "setup" is found, raise an error
+        raise ValueError("No container named 'setup' found in pod spec. The init container script expects to run in a container named 'setup'.")
+
+    def _validate_required_volumes(self, pod, setup_container):
         """Validate that all required volumes are present and correctly configured"""
         required_volumes = {
             'shared-status': {'type': 'emptyDir', 'mount_path': '/shared-status'},
@@ -127,7 +140,52 @@ class InitContainerManager:
                     raise ValueError(f"Volume '{vol_name}' must be a hostPath volume with type 'DirectoryOrCreate', "
                                    f"but found type '{volume.host_path.type}'")
 
+        # Check that volumes are mounted correctly in the setup container
+        if not setup_container.volume_mounts:
+            raise ValueError("Setup container has no volume mounts")
+
+        mount_map = {mount.name: mount for mount in setup_container.volume_mounts}
+
+        for vol_name, requirements in required_volumes.items():
+            if vol_name not in mount_map:
+                raise ValueError(f"Required volume '{vol_name}' is not mounted in setup container")
+
+            mount = mount_map[vol_name]
+            expected_path = requirements['mount_path']
+
+            if mount.mount_path != expected_path:
+                raise ValueError(f"Volume '{vol_name}' must be mounted at '{expected_path}', "
+                               f"but found mount path '{mount.mount_path}'")
+
         logger.info("All required volumes validated successfully")
+
+    def _validate_cache_volume_mount(self, setup_container, volume_name, cache_name):
+        """Validate that a cache volume has proper Bidirectional mount propagation"""
+        if not setup_container.volume_mounts:
+            raise ValueError(f"Cannot validate mount for cache volume '{volume_name}' - setup container has no volume mounts")
+
+        # Find the mount for this volume
+        cache_mount = None
+        for mount in setup_container.volume_mounts:
+            if mount.name == volume_name:
+                cache_mount = mount
+                break
+
+        if not cache_mount:
+            raise ValueError(f"Cache volume '{volume_name}' is not mounted in setup container")
+
+        # Validate mount propagation
+        if cache_mount.mount_propagation != 'Bidirectional':
+            raise ValueError(f"Cache volume '{volume_name}' must have Bidirectional mount propagation, "
+                           f"but found '{cache_mount.mount_propagation}'")
+
+        # Validate mount path follows expected pattern
+        expected_path = f"/overlay-data/{cache_name}/mnt"
+        if cache_mount.mount_path != expected_path:
+            raise ValueError(f"Cache volume '{volume_name}' should be mounted at '{expected_path}', "
+                           f"but found mount path '{cache_mount.mount_path}'")
+
+        logger.info(f"Cache volume '{volume_name}' mount configuration validated successfully")
 
     def create_directory_with_ownership(self, path, uid=1000, gid=1000):
         """Create directory and set ownership to uid:gid"""
