@@ -15,6 +15,7 @@ import sys
 import os
 import subprocess
 import time
+import signal
 from pathlib import Path
 from kubernetes import client, config
 import logging
@@ -241,10 +242,28 @@ class InitContainerManager:
             self.setup_complete_file.touch()
             logger.info("Created setup_complete file - agent container can now start")
 
+            # Set up signal handler for graceful shutdown
+            shutdown_requested = False
+
+            def signal_handler(signum, frame):
+                nonlocal shutdown_requested
+                logger.info(f"Received signal {signum} - pod shutdown has been initiated")
+                shutdown_requested = True
+
+            signal.signal(signal.SIGTERM, signal_handler)
+
             # Sleep indefinitely to keep init container running
             logger.info("Setup complete. Sleeping indefinitely...")
-            while True:
-                time.sleep(60)
+            logger.info("Waiting for SIGTERM signal to initiate shutdown...")
+
+            while not shutdown_requested:
+                try:
+                    time.sleep(60)
+                except KeyboardInterrupt:
+                    logger.info("Received KeyboardInterrupt - pod shutdown has been initiated")
+                    break
+
+            logger.info("Exiting startup process - shutdown initiated")
 
         except Exception as e:
             logger.error(f"Startup failed: {e}")
