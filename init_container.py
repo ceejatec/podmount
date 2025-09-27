@@ -86,70 +86,63 @@ class InitContainerManager:
 
         cache_volumes = []
 
-        # Find the container named "setup"
-        setup_container = self._find_setup_container(pod)
+        # Find the setup and agent containers
+        setup_container = self._find_container(pod, "setup")
+        agent_container = self._find_container(pod, "agent")
 
-        # Validate required volumes first
-        self._validate_required_volumes(pod, setup_container)
+        pod_volumes = {vol.name: vol for vol in pod.spec.volumes}
 
-        # Look for volumes with names ending in '-shared-mount' and validate them
-        volume_map = {vol.name: vol for vol in pod.spec.volumes}
-
-        for mount in setup_container.volume_mounts:
-            if mount.name.endswith('-shared-mount'):
-                cache_name = mount.name[:-len('-shared-mount')]
-
-                # Validate that this is an emptyDir volume
-                if mount.name not in volume_map:
-                    raise ValueError(f"Cache volume '{mount.name}' is mounted but not defined in pod volumes")
-
-                volume = volume_map[mount.name]
-                if not volume.empty_dir:
-                    raise ValueError(f"Cache volume '{mount.name}' must be an emptyDir volume, but it is not")
-
-                # Validate mount propagation for this volume
-                self._validate_cache_volume_mount(setup_container, mount.name, cache_name)
-
-                cache_volumes.append(cache_name)
-                logger.info(f"Found and validated cache volume: {cache_name}")
-
-        return cache_volumes
-
-    def _find_setup_container(self, pod):
-        """Find the container named 'setup' in the pod spec"""
-        # First check init containers
-        if pod.spec.init_containers:
-            for container in pod.spec.init_containers:
-                if container.name == "setup":
-                    logger.info(f"Found setup container in init containers: {container.name}")
-                    return container
-
-        # If not found in init containers, check regular containers
-        if pod.spec.containers:
-            for container in pod.spec.containers:
-                if container.name == "setup":
-                    logger.info(f"Found setup container in regular containers: {container.name}")
-                    return container
-
-        # If no container named "setup" is found, raise an error
-        raise ValueError("No container named 'setup' found in pod spec. The init container script expects to run in a container named 'setup'.")
-
-    def _validate_required_volumes(self, pod, setup_container):
-        """Validate that all required volumes are present and correctly configured"""
-        required_volumes = {
+        # Required volumes for the setup and agent containers
+        setup_req_vols = {
             'shared-status': {'type': 'emptyDir', 'mount_path': '/shared-status'},
             'overlay-data': {'type': 'emptyDir', 'mount_path': '/overlay-data'},
             'host-cache': {'type': 'hostPath', 'mount_path': '/host-cache'}
         }
+        agent_req_vols = {
+            'shared-status': {'type': 'emptyDir', 'mount_path': '/shared-status'},
+        }
 
-        # Check volumes exist and have correct types
-        volume_map = {vol.name: vol for vol in pod.spec.volumes}
+        # Look for volumes with names ending in '-shared-mount' and
+        # validate them in the setup and agent containers
+        for volume in pod_volumes:
+            if volume.endswith('-shared-mount'):
+                cache_name = volume[:-len('-shared-mount')]
+                logger.debug(f"Identified cache: {cache_name}")
+                setup_req_vols[f'{cache_name}-shared-mount'] = {
+                    'type': 'emptyDir', 'mount_path': f'/overlay-data/{cache_name}/mnt',
+                    'propagation': 'Bidirectional'
+                }
+                agent_req_vols[f'{cache_name}-shared-mount'] = {
+                    'type': 'emptyDir'
+                }
+                cache_volumes.append(cache_name)
 
-        for vol_name, requirements in required_volumes.items():
-            if vol_name not in volume_map:
+        self._validate_required_volumes(pod_volumes, setup_container, setup_req_vols)
+        self._validate_required_volumes(pod_volumes, agent_container, agent_req_vols)
+
+        return cache_volumes
+
+    def _find_container(self, pod, container_name):
+        """Find a named container in the pod spec"""
+        # Check regular containers for the setup container
+        if pod.spec.containers:
+            for container in pod.spec.containers:
+                if container.name == container_name:
+                    logger.debug(f"Found {container_name} container: {container.name}")
+                    return container
+
+        # If no container is found, raise an error
+        raise ValueError(f"No container named '{container_name}' found in pod spec.")
+
+    def _validate_required_volumes(self, pod_volumes, container, req_map):
+        """Validate that all required volumes are present and correctly configured for the given container"""
+
+        # Check volumes exist in the pod spec and have correct types
+        for vol_name, requirements in req_map.items():
+            if vol_name not in pod_volumes:
                 raise ValueError(f"Required volume '{vol_name}' not found in pod spec")
 
-            volume = volume_map[vol_name]
+            volume = pod_volumes[vol_name]
 
             if requirements['type'] == 'emptyDir':
                 if not volume.empty_dir:
@@ -161,70 +154,47 @@ class InitContainerManager:
                     raise ValueError(f"Volume '{vol_name}' must be a hostPath volume with type 'DirectoryOrCreate', "
                                    f"but found type '{volume.host_path.type}'")
 
-        # Check that volumes are mounted correctly in the setup container
-        if not setup_container.volume_mounts:
-            raise ValueError("Setup container has no volume mounts")
+        # Check that volumes are mounted correctly in the container
+        if not container.volume_mounts:
+            raise ValueError("Container has no volume mounts")
 
-        mount_map = {mount.name: mount for mount in setup_container.volume_mounts}
+        mount_map = {mount.name: mount for mount in container.volume_mounts}
 
-        for vol_name, requirements in required_volumes.items():
+        for vol_name, requirements in req_map.items():
             if vol_name not in mount_map:
-                raise ValueError(f"Required volume '{vol_name}' is not mounted in setup container")
+                raise ValueError(f"Required volume '{vol_name}' is not mounted in container")
 
             mount = mount_map[vol_name]
-            expected_path = requirements['mount_path']
+            if 'mount_path' in requirements:
+                expected_path = requirements['mount_path']
+                if mount.mount_path != expected_path:
+                    raise ValueError(f"Volume '{vol_name}' must be mounted at '{expected_path}', "
+                                   f"but found mount path '{mount.mount_path}'")
+            if 'propagation' in requirements:
+                if mount.mount_propagation != requirements['propagation']:
+                    raise ValueError(f"Volume '{vol_name}' must have '{requirements['propagation']}' mount propagation, "
+                                   f"but found '{mount.mount_propagation}'")
 
-            if mount.mount_path != expected_path:
-                raise ValueError(f"Volume '{vol_name}' must be mounted at '{expected_path}', "
-                               f"but found mount path '{mount.mount_path}'")
-
-        logger.info("All required volumes validated successfully")
-
-    def _validate_cache_volume_mount(self, setup_container, volume_name, cache_name):
-        """Validate that a cache volume has proper Bidirectional mount propagation"""
-        if not setup_container.volume_mounts:
-            raise ValueError(f"Cannot validate mount for cache volume '{volume_name}' - setup container has no volume mounts")
-
-        # Find the mount for this volume
-        cache_mount = None
-        for mount in setup_container.volume_mounts:
-            if mount.name == volume_name:
-                cache_mount = mount
-                break
-
-        if not cache_mount:
-            raise ValueError(f"Cache volume '{volume_name}' is not mounted in setup container")
-
-        # Validate mount propagation
-        if cache_mount.mount_propagation != 'Bidirectional':
-            raise ValueError(f"Cache volume '{volume_name}' must have Bidirectional mount propagation, "
-                           f"but found '{cache_mount.mount_propagation}'")
-
-        # Validate mount path follows expected pattern
-        expected_path = f"/overlay-data/{cache_name}/mnt"
-        if cache_mount.mount_path != expected_path:
-            raise ValueError(f"Cache volume '{volume_name}' should be mounted at '{expected_path}', "
-                           f"but found mount path '{cache_mount.mount_path}'")
-
-        logger.info(f"Cache volume '{volume_name}' mount configuration validated successfully")
+        logger.info(f"All required volumes for '{container.name}' validated successfully")
 
     def create_directory_with_ownership(self, path, uid=1000, gid=1000):
         """Create directory and set ownership to uid:gid"""
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
         os.chown(path, uid, gid)
-        logger.info(f"Created directory {path} with ownership {uid}:{gid}")
+        logger.debug(f"Created directory {path} with ownership {uid}:{gid}")
 
     def run_command(self, cmd, check=True):
         """Run a shell command and log the result"""
-        logger.info(f"Running command: {' '.join(cmd)}")
+        logger.debug(f"Running command: {' '.join(cmd)}")
         try:
             result = subprocess.run(cmd, check=check, capture_output=True, text=True)
             if result.stdout:
-                logger.info(f"Command output: {result.stdout.strip()}")
+                logger.debug(f"Command output: {result.stdout.strip()}")
             return result
         except subprocess.CalledProcessError as e:
-            logger.error(f"Command failed: {e}")
+            logger.error(f"{e}")
+            logger.error(f"Command: {' '.join(cmd)}")
             if e.stdout:
                 logger.error(f"stdout: {e.stdout}")
             if e.stderr:
@@ -261,11 +231,11 @@ class InitContainerManager:
         ]
 
         self.run_command(mount_cmd)
-        logger.info(f"Successfully created overlay mount for {cache_name}")
+        logger.debug(f"Successfully created overlay mount for {cache_name}")
 
     def unmount_overlay(self, cache_name):
         """Unmount overlay for a specific cache"""
-        logger.info(f"Unmounting overlay for cache: {cache_name}")
+        logger.debug(f"Unmounting overlay for cache: {cache_name}")
 
         mount_point = self.overlay_data_path / cache_name / "mnt"
 
@@ -275,13 +245,7 @@ class InitContainerManager:
                 self.run_command(umount_cmd)
                 logger.info(f"Successfully unmounted overlay for {cache_name}")
             except subprocess.CalledProcessError as e:
-                logger.warning(f"Failed to unmount {mount_point}: {e}")
-                # Try lazy unmount as fallback
-                try:
-                    self.run_command(["umount", "-l", str(mount_point)])
-                    logger.info(f"Successfully lazy unmounted overlay for {cache_name}")
-                except subprocess.CalledProcessError:
-                    logger.error(f"Failed to unmount {mount_point} even with lazy unmount")
+                logger.error(f"Failed to unmount {mount_point}: {e}")
         else:
             logger.warning(f"Mount point {mount_point} does not exist")
 
