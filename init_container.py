@@ -55,8 +55,8 @@ class InitContainerManager:
                 logger.error(f"Failed to load Kubernetes configuration: {e}")
                 raise
 
-    def get_current_pod_info(self):
-        """Get information about the current pod"""
+    def get_current_pod(self):
+        """Get the current pod instance"""
         try:
             # Read namespace from service account
             with open("/var/run/secrets/kubernetes.io/serviceaccount/namespace", "r") as f:
@@ -68,19 +68,21 @@ class InitContainerManager:
                 raise RuntimeError("Could not determine pod name from HOSTNAME environment variable")
 
             logger.info(f"Current pod: {namespace}/{pod_name}")
-            return namespace, pod_name
+
+            # Get the pod instance from Kubernetes API
+            v1 = client.CoreV1Api()
+            try:
+                pod = v1.read_namespaced_pod(name=pod_name, namespace=namespace)
+                return pod
+            except client.exceptions.ApiException as e:
+                logger.error(f"Failed to read pod {namespace}/{pod_name}: {e}")
+                raise
+
         except FileNotFoundError:
             raise RuntimeError("Not running in a Kubernetes pod - namespace file not found")
 
-    def get_cache_volumes(self, namespace, pod_name):
+    def get_cache_volumes(self, pod):
         """Get all cache volumes from the current pod spec and validate configuration"""
-        v1 = client.CoreV1Api()
-
-        try:
-            pod = v1.read_namespaced_pod(name=pod_name, namespace=namespace)
-        except client.exceptions.ApiException as e:
-            logger.error(f"Failed to read pod {namespace}/{pod_name}: {e}")
-            raise
 
         cache_volumes = []
 
@@ -91,12 +93,22 @@ class InitContainerManager:
         self._validate_required_volumes(pod, setup_container)
 
         # Look for volumes with names ending in '-shared-mount' and validate them
-        for volume in setup_container.volume_mounts:
-            if volume.name.endswith('-shared-mount'):
-                cache_name = volume.name[:-len('-shared-mount')]
+        volume_map = {vol.name: vol for vol in pod.spec.volumes}
+
+        for mount in setup_container.volume_mounts:
+            if mount.name.endswith('-shared-mount'):
+                cache_name = mount.name[:-len('-shared-mount')]
+
+                # Validate that this is an emptyDir volume
+                if mount.name not in volume_map:
+                    raise ValueError(f"Cache volume '{mount.name}' is mounted but not defined in pod volumes")
+
+                volume = volume_map[mount.name]
+                if not volume.empty_dir:
+                    raise ValueError(f"Cache volume '{mount.name}' must be an emptyDir volume, but it is not")
 
                 # Validate mount propagation for this volume
-                self._validate_cache_volume_mount(setup_container, volume.name, cache_name)
+                self._validate_cache_volume_mount(setup_container, mount.name, cache_name)
 
                 cache_volumes.append(cache_name)
                 logger.info(f"Found and validated cache volume: {cache_name}")
@@ -105,10 +117,19 @@ class InitContainerManager:
 
     def _find_setup_container(self, pod):
         """Find the container named 'setup' in the pod spec"""
-        print(pod.spec)
-        for container in pod.spec.containers:
-            if container.name == "init":
-                return container
+        # First check init containers
+        if pod.spec.init_containers:
+            for container in pod.spec.init_containers:
+                if container.name == "setup":
+                    logger.info(f"Found setup container in init containers: {container.name}")
+                    return container
+
+        # If not found in init containers, check regular containers
+        if pod.spec.containers:
+            for container in pod.spec.containers:
+                if container.name == "setup":
+                    logger.info(f"Found setup container in regular containers: {container.name}")
+                    return container
 
         # If no container named "setup" is found, raise an error
         raise ValueError("No container named 'setup' found in pod spec. The init container script expects to run in a container named 'setup'.")
@@ -272,12 +293,12 @@ class InitContainerManager:
             # Connect to Kubernetes API
             self.connect_to_k8s()
 
-            # Get current pod information
-            namespace, pod_name = self.get_current_pod_info()
+            # Get current pod instance
+            pod = self.get_current_pod()
 
             # Get all cache volumes from pod spec and validate configuration
             try:
-                cache_volumes = self.get_cache_volumes(namespace, pod_name)
+                cache_volumes = self.get_cache_volumes(pod)
             except ValueError as e:
                 logger.error(f"Pod configuration validation failed: {e}")
                 raise
